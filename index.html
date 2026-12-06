@@ -442,14 +442,14 @@
       <h2>Participants</h2>
       <textarea id="participants-textarea" placeholder="Un prénom par ligne ou séparés par des virgules"></textarea>
       <p class="hint">
-        Le tirage est déterministe selon la liste et un identifiant de tirage : tout le monde obtient une attribution cohérente sans boucle sur soi-même.
+        Chaque tirage génère une clé aléatoire unique : personne ne se tire soi-même, et le lien partagé garde exactement ce tirage pour tout le monde.
       </p>
       <div style="display: flex; gap: 8px; flex-wrap: wrap;">
         <button type="button" class="btn btn-primary btn-sm" id="save-pool-btn">
           Appliquer la liste
         </button>
         <button type="button" class="btn btn-secondary btn-sm" id="reshuffle-btn">
-          Nouveau tirage
+          Nouveau tirage aléatoire
         </button>
         <button type="button" class="btn btn-secondary btn-sm" id="make-link-btn">
           Générer un lien participant
@@ -482,23 +482,32 @@
         "Franky"
       ],
 
-      // Place IMG_9420.jpg, IMG_9419.jpg, IMG_9418.jpg, IMG_9417.jpg et IMG_1058.jpeg
-      // dans le même dossier que secret-santa.html (ou remplace par des URLs)
       photos: {
-        "Joanne": "IMG_9420.jpg",
-        "Franky": "IMG_9419.jpg",
-        "Franck K": "IMG_9418.jpg",
-        "Steph": "IMG_9417.jpg",
+        "Joanne": "IMG_9420.png",
+        "Franky": "IMG_9419.png",
+        "Franck K": "IMG_9418.png",
+        "Steph": "IMG_9417.png",
         "Aliona": ""
       },
 
-      backgroundImage: "IMG_1058.jpeg",
+      // Mets "IMG_1058.jpeg" ici une fois l'image uploadée sur GitHub
+      backgroundImage: "",
 
       exclusions: [],
 
-      drawSeed: "secret-santa-2026"
+      // Si laissé vide, un tirage aléatoire est généré à chaque chargement
+      drawSeed: ""
     };
     // =========================================================================
+
+    function generateRandomSeed() {
+      if (window.crypto && window.crypto.getRandomValues) {
+        const arr = new Uint32Array(4);
+        window.crypto.getRandomValues(arr);
+        return Array.from(arr, (n) => n.toString(36)).join("-");
+      }
+      return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    }
 
     function normalizeName(str) {
       return (str || "")
@@ -621,7 +630,7 @@
         if (Array.isArray(json.p) && json.p.length >= 2) {
           return {
             participants: json.p.map((x) => String(x).trim()).filter(Boolean),
-            seed: typeof json.s === "string" && json.s ? json.s : SECRET_SANTA_CONFIG.drawSeed,
+            seed: typeof json.s === "string" && json.s ? json.s : generateRandomSeed(),
             locked: Boolean(json.lock)
           };
         }
@@ -708,7 +717,9 @@
     const isOrganizerLocked = isOrganizerLockedByUrl(hashState);
 
     let currentParticipants = hashState ? hashState.participants : [...SECRET_SANTA_CONFIG.participants];
-    let currentSeed = hashState ? hashState.seed : SECRET_SANTA_CONFIG.drawSeed;
+    let currentSeed = hashState
+      ? hashState.seed
+      : (SECRET_SANTA_CONFIG.drawSeed || "").trim() || generateRandomSeed();
     let isBlurred = false;
 
     const selectEl = document.getElementById("participant-select");
@@ -913,7 +924,7 @@
 
     reshuffleBtn.addEventListener("click", () => {
       hideError();
-      currentSeed = `${currentSeed}-${Math.random().toString(36).slice(2, 7)}`;
+      currentSeed = generateRandomSeed();
       revealBox.style.display = "none";
       if (shareBox.style.display === "block") {
         shareUrlInput.value = buildParticipantShareUrl();
