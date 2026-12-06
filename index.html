@@ -442,7 +442,7 @@
       <h2>Participants</h2>
       <textarea id="participants-textarea" placeholder="Un prénom par ligne ou séparés par des virgules"></textarea>
       <p class="hint">
-        Chaque tirage génère une clé aléatoire unique : personne ne se tire soi-même, et un receveur déjà attribué ne peut plus être tiré.
+        Tirage vraiment aléatoire à chaque session : personne ne se tire soi-même, et chaque personne tirée sort du pot pour les suivants.
       </p>
       <div style="display: flex; gap: 8px; flex-wrap: wrap;">
         <button type="button" class="btn btn-primary btn-sm" id="save-pool-btn">
@@ -492,13 +492,27 @@
       drawSeed: ""
     };
 
-    function generateRandomSeed() {
+    function randomInt(max) {
+      if (max <= 0) return 0;
       if (window.crypto && window.crypto.getRandomValues) {
-        const arr = new Uint32Array(4);
-        window.crypto.getRandomValues(arr);
-        return Array.from(arr, (n) => n.toString(36)).join("-");
+        const limit = Math.floor(0x100000000 / max) * max;
+        const buf = new Uint32Array(1);
+        let val = 0;
+        do {
+          window.crypto.getRandomValues(buf);
+          val = buf[0];
+        } while (val >= limit);
+        return val % max;
       }
-      return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      return Math.floor(Math.random() * max);
+    }
+
+    function generateRandomSeed() {
+      const parts = [];
+      for (let i = 0; i < 4; i++) {
+        parts.push(randomInt(0x100000000).toString(36));
+      }
+      return parts.join("-");
     }
 
     function normalizeName(str) {
@@ -531,71 +545,51 @@
       return "";
     }
 
-    function hashString(str) {
-      let h = 2166136261 >>> 0;
-      for (let i = 0; i < str.length; i++) {
-        h ^= str.charCodeAt(i);
-        h = Math.imul(h, 16777619);
+    function shuffleArrayCrypto(arr) {
+      const copy = [...arr];
+      for (let i = copy.length - 1; i > 0; i--) {
+        const j = randomInt(i + 1);
+        [copy[i], copy[j]] = [copy[j], copy[i]];
       }
-      return h >>> 0;
+      return copy;
     }
 
-    function mulberry32(seed) {
-      let a = seed >>> 0;
-      return function () {
-        a |= 0;
-        a = (a + 0x6d2b79f5) | 0;
-        let t = Math.imul(a ^ (a >>> 15), 1 | a);
-        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-      };
-    }
-
-    function computeAssignments(participants, exclusions, seedStr) {
+    function validatePool(participants) {
       const n = participants.length;
       if (n < 2) {
-        return { error: "Il faut au moins 2 participants pour faire un tirage." };
+        return "Il faut au moins 2 participants pour faire un tirage.";
       }
-
       const normList = participants.map(normalizeName);
-      const uniqueCheck = new Set(normList);
-      if (uniqueCheck.size !== n) {
-        return { error: "Chaque prénom doit être unique." };
+      if (new Set(normList).size !== n) {
+        return "Chaque prénom doit être unique.";
       }
+      return null;
+    }
 
-      const forbidden = new Set(
-        (exclusions || []).map(([from, to]) => `${normalizeName(from)}->${normalizeName(to)}`)
+    function isEdgeAllowed(giverName, receiverName, exclusions) {
+      const gNorm = normalizeName(giverName);
+      const rNorm = normalizeName(receiverName);
+      if (!gNorm || !rNorm || gNorm === rNorm) return false;
+      return !(exclusions || []).some(
+        ([from, to]) => normalizeName(from) === gNorm && normalizeName(to) === rNorm
       );
+    }
 
-      for (let attempt = 0; attempt < 250; attempt++) {
-        const rng = mulberry32(hashString(`${seedStr}::${attempt}::${participants.join("|")}`));
-        const receivers = [...participants];
-
-        for (let i = receivers.length - 1; i > 0; i--) {
-          const j = Math.floor(rng() * (i + 1));
-          [receivers[i], receivers[j]] = [receivers[j], receivers[i]];
-        }
-
-        let valid = true;
-        const map = new Map();
-
-        for (let i = 0; i < n; i++) {
-          const giver = participants[i];
-          const receiver = receivers[i];
-          const edge = `${normalizeName(giver)}->${normalizeName(receiver)}`;
-          if (normalizeName(giver) === normalizeName(receiver) || forbidden.has(edge)) {
-            valid = false;
-            break;
-          }
-          map.set(normalizeName(giver), receiver);
-        }
-
-        if (valid) {
-          return { assignments: map };
+    function canCompleteMatching(remainingGivers, remainingReceivers, exclusions) {
+      if (remainingGivers.length === 0) return true;
+      const [firstGiver, ...restGivers] = remainingGivers;
+      const validChoices = remainingReceivers.filter((rec) =>
+        isEdgeAllowed(firstGiver, rec, exclusions)
+      );
+      if (validChoices.length === 0) return false;
+      for (let i = 0; i < validChoices.length; i++) {
+        const chosen = validChoices[i];
+        const nextReceivers = remainingReceivers.filter((_, idx) => idx !== remainingReceivers.indexOf(chosen));
+        if (canCompleteMatching(restGivers, nextReceivers, exclusions)) {
+          return true;
         }
       }
-
-      return { error: "Impossible de trouver un tirage valide avec ces exclusions." };
+      return false;
     }
 
     function encodeStateToHash(participants, seed) {
@@ -714,7 +708,7 @@
       : (SECRET_SANTA_CONFIG.drawSeed || "").trim() || generateRandomSeed();
     let isBlurred = false;
 
-    const STORAGE_KEY = "secret_santa_drawn_v1";
+    const STORAGE_KEY = "secret_santa_draws_v2";
 
     function getStoredDraws() {
       try {
@@ -745,48 +739,39 @@
     }
 
     function pickAvailableReceiver(giverName) {
-      const result = computeAssignments(
-        currentParticipants,
-        SECRET_SANTA_CONFIG.exclusions,
-        currentSeed
-      );
-      if (result.error) return result;
+      const poolError = validatePool(currentParticipants);
+      if (poolError) return { error: poolError };
 
       const giverNorm = normalizeName(giverName);
       const stored = getStoredDraws();
 
-      // Si ce participant a déjà tiré au sort avec cette seed, on lui rend son résultat
       if (stored.draws[giverNorm]) {
         return { receiver: stored.draws[giverNorm] };
       }
 
-      const alreadyTakenNorm = new Set(
-        Object.values(stored.draws).map((r) => normalizeName(r))
+      const takenNorms = new Set(Object.values(stored.draws).map((r) => normalizeName(r)));
+      const remainingReceivers = currentParticipants.filter(
+        (p) => !takenNorms.has(normalizeName(p))
       );
 
-      const candidates = currentParticipants.filter((candidate) => {
-        const cNorm = normalizeName(candidate);
-        if (cNorm === giverNorm) return false;
-        if (alreadyTakenNorm.has(cNorm)) return false;
-        const edge = `${giverNorm}->${cNorm}`;
-        const forbidden = new Set(
-          (SECRET_SANTA_CONFIG.exclusions || []).map(([from, to]) => `${normalizeName(from)}->${normalizeName(to)}`)
+      const remainingGivers = currentParticipants.filter(
+        (p) => !Object.prototype.hasOwnProperty.call(stored.draws, normalizeName(p))
+      );
+      const otherGivers = remainingGivers.filter((p) => normalizeName(p) !== giverNorm);
+
+      const shuffledCandidates = shuffleArrayCrypto(remainingReceivers).filter((cand) => {
+        if (!isEdgeAllowed(giverName, cand, SECRET_SANTA_CONFIG.exclusions)) return false;
+        const nextReceivers = remainingReceivers.filter(
+          (rec) => normalizeName(rec) !== normalizeName(cand)
         );
-        return !forbidden.has(edge);
+        return canCompleteMatching(otherGivers, nextReceivers, SECRET_SANTA_CONFIG.exclusions);
       });
 
-      if (candidates.length === 0) {
-        return { error: "Plus aucun prénom disponible pour le tirage." };
+      if (shuffledCandidates.length === 0) {
+        return { error: "Aucun tirage valide possible avec la configuration actuelle." };
       }
 
-      // Si le tirage précalculé est encore disponible, on l'utilise ; sinon on pioche au hasard parmi les restants
-      const planned = result.assignments.get(giverNorm);
-      let chosenReceiver = planned;
-      if (!planned || alreadyTakenNorm.has(normalizeName(planned))) {
-        const idx = Math.floor(Math.random() * candidates.length);
-        chosenReceiver = candidates[idx];
-      }
-
+      const chosenReceiver = shuffledCandidates[randomInt(shuffledCandidates.length)];
       saveStoredDraw(giverNorm, chosenReceiver);
       return { receiver: chosenReceiver };
     }
@@ -969,54 +954,4 @@
       return `${base}${encodeStateToHash(currentParticipants, currentSeed)}`;
     }
 
-    savePoolBtn.addEventListener("click", () => {
-      hideError();
-      const list = parseTextareaNames();
-      const check = computeAssignments(list, SECRET_SANTA_CONFIG.exclusions, currentSeed);
-      if (check.error) {
-        showError(check.error);
-        return;
-      }
-      currentParticipants = list;
-      clearStoredDraws();
-      revealBox.style.display = "none";
-      populateSelect();
-      if (shareBox.style.display === "block") {
-        shareUrlInput.value = buildParticipantShareUrl();
-      }
-    });
-
-    reshuffleBtn.addEventListener("click", () => {
-      hideError();
-      currentSeed = generateRandomSeed();
-      clearStoredDraws();
-      revealBox.style.display = "none";
-      if (shareBox.style.display === "block") {
-        shareUrlInput.value = buildParticipantShareUrl();
-      }
-    });
-
-    makeLinkBtn.addEventListener("click", () => {
-      shareUrlInput.value = buildParticipantShareUrl();
-      shareBox.style.display = "block";
-      copiedMsg.style.display = "none";
-    });
-
-    copyLinkBtn.addEventListener("click", async () => {
-      const url = shareUrlInput.value;
-      if (!url) return;
-      try {
-        await navigator.clipboard.writeText(url);
-        copiedMsg.style.display = "block";
-      } catch (_) {
-        shareUrlInput.select();
-        document.execCommand("copy");
-        copiedMsg.style.display = "block";
-      }
-    });
-
-    applyBackgroundImage();
-    populateSelect();
-  </script>
-</body>
-</html>
+    savePoolBtn.addEvent
