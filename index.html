@@ -440,4 +440,571 @@
 
     <section class="organizer-panel" id="organizer-panel">
       <h2>Participants</h2>
-      <textarea id="participants-textarea" placeholder="Un prénom par
+      <textarea id="participants-textarea" placeholder="Un prénom par ligne ou séparés par des virgules"></textarea>
+      <p class="hint">
+        Tirage vraiment aléatoire à chaque session : personne ne se tire soi-même, et chaque personne tirée sort du pot pour les suivants.
+      </p>
+      <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+        <button type="button" class="btn btn-primary btn-sm" id="save-pool-btn">
+          Appliquer la liste
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" id="reshuffle-btn">
+          Nouveau tirage aléatoire
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" id="make-link-btn">
+          Générer un lien participant
+        </button>
+      </div>
+
+      <div class="share-box" id="share-box">
+        <label for="share-url">Lien à partager aux participants (sans mode organisateur)</label>
+        <div class="share-row">
+          <input type="text" id="share-url" readonly />
+          <button type="button" class="btn btn-secondary btn-sm" id="copy-link-btn">
+            Copier
+          </button>
+        </div>
+        <div class="copied-msg" id="copied-msg">Lien copié.</div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const SECRET_SANTA_CONFIG = {
+      participants: [
+        "Steph",
+        "Aliona",
+        "Joanne",
+        "Franck K",
+        "Franky"
+      ],
+
+      photos: {
+        "Joanne": "IMG_9420.png",
+        "Franky": "IMG_9419.png",
+        "Franck K": "IMG_9418.png",
+        "Steph": "IMG_9417.png",
+        "Aliona": ""
+      },
+
+      backgroundImage: "",
+      exclusions: [],
+      drawSeed: ""
+    };
+
+    const selectEl = document.getElementById("participant-select");
+    const inputEl = document.getElementById("participant-input");
+    const revealBtn = document.getElementById("reveal-btn");
+    const errorBox = document.getElementById("error-box");
+    const revealBox = document.getElementById("reveal-box");
+    const secretTargetEl = document.getElementById("secret-target");
+    const recipientPhotoEl = document.getElementById("recipient-photo");
+    const recipientFallbackEl = document.getElementById("recipient-fallback");
+    const recipientNameEl = document.getElementById("recipient-name");
+    const toggleBlurBtn = document.getElementById("toggle-blur-btn");
+    const resetBtn = document.getElementById("reset-btn");
+
+    const organizerToggleWrap = document.getElementById("organizer-toggle");
+    const toggleOrgBtn = document.getElementById("toggle-organizer-btn");
+    const toggleKitschBtn = document.getElementById("toggle-kitsch-btn");
+    const orgPanel = document.getElementById("organizer-panel");
+    const textareaEl = document.getElementById("participants-textarea");
+    const savePoolBtn = document.getElementById("save-pool-btn");
+    const reshuffleBtn = document.getElementById("reshuffle-btn");
+    const makeLinkBtn = document.getElementById("make-link-btn");
+    const shareBox = document.getElementById("share-box");
+    const shareUrlInput = document.getElementById("share-url");
+    const copyLinkBtn = document.getElementById("copy-link-btn");
+    const copiedMsg = document.getElementById("copied-msg");
+
+    function randomInt(max) {
+      if (max <= 0) return 0;
+      if (window.crypto && window.crypto.getRandomValues) {
+        const limit = Math.floor(0x100000000 / max) * max;
+        const buf = new Uint32Array(1);
+        let val = 0;
+        do {
+          window.crypto.getRandomValues(buf);
+          val = buf[0];
+        } while (val >= limit);
+        return val % max;
+      }
+      return Math.floor(Math.random() * max);
+    }
+
+    function generateRandomSeed() {
+      const parts = [];
+      for (let i = 0; i < 4; i++) {
+        parts.push(randomInt(0x100000000).toString(36));
+      }
+      return parts.join("-");
+    }
+
+    function normalizeName(str) {
+      return (str || "")
+        .trim()
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "");
+    }
+
+    function applyBackgroundImage() {
+      const bgEl = document.getElementById("bg-layer");
+      const src = (SECRET_SANTA_CONFIG.backgroundImage || "").trim();
+      if (src) {
+        bgEl.style.backgroundImage = `url("${src.replace(/"/g, "%22")}")`;
+      }
+    }
+
+    function getPhotoForParticipant(name) {
+      if (!name) return "";
+      if (SECRET_SANTA_CONFIG.photos && SECRET_SANTA_CONFIG.photos[name]) {
+        return SECRET_SANTA_CONFIG.photos[name].trim();
+      }
+      const targetNorm = normalizeName(name);
+      for (const [key, val] of Object.entries(SECRET_SANTA_CONFIG.photos || {})) {
+        if (normalizeName(key) === targetNorm && val && val.trim()) {
+          return val.trim();
+        }
+      }
+      return "";
+    }
+
+    function shuffleArrayCrypto(arr) {
+      const copy = [...arr];
+      for (let i = copy.length - 1; i > 0; i--) {
+        const j = randomInt(i + 1);
+        [copy[i], copy[j]] = [copy[j], copy[i]];
+      }
+      return copy;
+    }
+
+    function validatePool(participants) {
+      const n = participants.length;
+      if (n < 2) {
+        return "Il faut au moins 2 participants pour faire un tirage.";
+      }
+      const normList = participants.map(normalizeName);
+      if (new Set(normList).size !== n) {
+        return "Chaque prénom doit être unique.";
+      }
+      return null;
+    }
+
+    function isEdgeAllowed(giverName, receiverName, exclusions) {
+      const gNorm = normalizeName(giverName);
+      const rNorm = normalizeName(receiverName);
+      if (!gNorm || !rNorm || gNorm === rNorm) return false;
+      return !(exclusions || []).some(
+        ([from, to]) => normalizeName(from) === gNorm && normalizeName(to) === rNorm
+      );
+    }
+
+    function canCompleteMatching(remainingGivers, remainingReceivers, exclusions) {
+      if (remainingGivers.length === 0) return true;
+      const [firstGiver, ...restGivers] = remainingGivers;
+      const validChoices = remainingReceivers.filter((rec) =>
+        isEdgeAllowed(firstGiver, rec, exclusions)
+      );
+      if (validChoices.length === 0) return false;
+      for (let i = 0; i < validChoices.length; i++) {
+        const chosen = validChoices[i];
+        const nextReceivers = remainingReceivers.filter(
+          (_, idx) => idx !== remainingReceivers.indexOf(chosen)
+        );
+        if (canCompleteMatching(restGivers, nextReceivers, exclusions)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function encodeStateToHash(participants, seed) {
+      const payload = JSON.stringify({ p: participants, s: seed, lock: true });
+      const bytes = new TextEncoder().encode(payload);
+      let bin = "";
+      bytes.forEach((b) => {
+        bin += String.fromCharCode(b);
+      });
+      return "#state=" + encodeURIComponent(btoa(bin));
+    }
+
+    function decodeStateFromHash() {
+      const h = window.location.hash || "";
+      if (!h.startsWith("#state=")) return null;
+      try {
+        const b64 = decodeURIComponent(h.slice(7));
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) {
+          bytes[i] = bin.charCodeAt(i);
+        }
+        const json = JSON.parse(new TextDecoder().decode(bytes));
+        if (Array.isArray(json.p) && json.p.length >= 2) {
+          return {
+            participants: json.p.map((x) => String(x).trim()).filter(Boolean),
+            seed: typeof json.s === "string" && json.s ? json.s : generateRandomSeed(),
+            locked: Boolean(json.lock)
+          };
+        }
+      } catch (_) {
+        return null;
+      }
+      return null;
+    }
+
+    function isOrganizerLockedByUrl(decodedState) {
+      const params = new URLSearchParams(window.location.search);
+      const hash = (window.location.hash || "").toLowerCase();
+      if (params.get("participant") === "1" || params.get("mode") === "guest") return true;
+      if (hash.includes("lock") || hash.includes("guest")) return true;
+      if (decodedState && decodedState.locked) return true;
+      return false;
+    }
+
+    const confettiCanvas = document.getElementById("confetti-canvas");
+    const ctx = confettiCanvas.getContext("2d");
+    let confettiParticles = [];
+    let confettiAnimId = null;
+
+    function resizeCanvas() {
+      confettiCanvas.width = window.innerWidth;
+      confettiCanvas.height = window.innerHeight;
+    }
+
+    function launchConfetti() {
+      resizeCanvas();
+      const colors = ["#f2c14e", "#e0313a", "#2ecc71", "#ffffff", "#ff7b89", "#60a5fa"];
+      confettiParticles = Array.from({ length: 120 }, () => ({
+        x: Math.random() * confettiCanvas.width,
+        y: -20 - Math.random() * confettiCanvas.height * 0.4,
+        w: 6 + Math.random() * 8,
+        h: 4 + Math.random() * 6,
+        vx: (Math.random() - 0.5) * 4,
+        vy: 2.5 + Math.random() * 4.5,
+        rot: Math.random() * Math.PI * 2,
+        vRot: (Math.random() - 0.5) * 0.2,
+        color: colors[Math.floor(Math.random() * colors.length)],
+        alpha: 1
+      }));
+
+      if (confettiAnimId) cancelAnimationFrame(confettiAnimId);
+
+      function tick() {
+        ctx.clearRect(0, 0, confettiCanvas.width, confettiCanvas.height);
+        let alive = 0;
+
+        for (const p of confettiParticles) {
+          p.x += p.vx;
+          p.y += p.vy;
+          p.vy += 0.04;
+          p.rot += p.vRot;
+          if (p.y > confettiCanvas.height * 0.78) {
+            p.alpha = Math.max(0, p.alpha - 0.025);
+          }
+          if (p.alpha > 0 && p.y < confettiCanvas.height + 30) {
+            alive++;
+            ctx.save();
+            ctx.globalAlpha = p.alpha;
+            ctx.translate(p.x, p.y);
+            ctx.rotate(p.rot);
+            ctx.fillStyle = p.color;
+            ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
+            ctx.restore();
+          }
+        }
+
+        if (alive > 0) {
+          confettiAnimId = requestAnimationFrame(tick);
+        } else {
+          ctx.clearRect(0, 0, confettiCanvas.width, confettiCanvas.height);
+        }
+      }
+
+      confettiAnimId = requestAnimationFrame(tick);
+    }
+
+    window.addEventListener("resize", resizeCanvas);
+
+    const hashState = decodeStateFromHash();
+    const isOrganizerLocked = isOrganizerLockedByUrl(hashState);
+
+    let currentParticipants = hashState ? hashState.participants : [...SECRET_SANTA_CONFIG.participants];
+    let currentSeed = hashState
+      ? hashState.seed
+      : (SECRET_SANTA_CONFIG.drawSeed || "").trim() || generateRandomSeed();
+    let isBlurred = false;
+
+    const STORAGE_KEY = "secret_santa_draws_v2";
+
+    function getStoredDraws() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return { seed: currentSeed, draws: {} };
+        const parsed = JSON.parse(raw);
+        if (parsed.seed !== currentSeed) {
+          return { seed: currentSeed, draws: {} };
+        }
+        return { seed: currentSeed, draws: parsed.draws || {} };
+      } catch (_) {
+        return { seed: currentSeed, draws: {} };
+      }
+    }
+
+    function saveStoredDraw(giverNorm, receiverName) {
+      const state = getStoredDraws();
+      state.draws[giverNorm] = receiverName;
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({ seed: currentSeed, draws: state.draws }));
+      } catch (_) {}
+    }
+
+    function clearStoredDraws() {
+      try {
+        localStorage.removeItem(STORAGE_KEY);
+      } catch (_) {}
+    }
+
+    function pickAvailableReceiver(giverName) {
+      const poolError = validatePool(currentParticipants);
+      if (poolError) return { error: poolError };
+
+      const giverNorm = normalizeName(giverName);
+      const stored = getStoredDraws();
+
+      if (stored.draws[giverNorm]) {
+        return { receiver: stored.draws[giverNorm] };
+      }
+
+      const takenNorms = new Set(Object.values(stored.draws).map((r) => normalizeName(r)));
+      const remainingReceivers = currentParticipants.filter(
+        (p) => !takenNorms.has(normalizeName(p))
+      );
+
+      const remainingGivers = currentParticipants.filter(
+        (p) => !Object.prototype.hasOwnProperty.call(stored.draws, normalizeName(p))
+      );
+      const otherGivers = remainingGivers.filter((p) => normalizeName(p) !== giverNorm);
+
+      const shuffledCandidates = shuffleArrayCrypto(remainingReceivers).filter((cand) => {
+        if (!isEdgeAllowed(giverName, cand, SECRET_SANTA_CONFIG.exclusions)) return false;
+        const nextReceivers = remainingReceivers.filter(
+          (rec) => normalizeName(rec) !== normalizeName(cand)
+        );
+        return canCompleteMatching(otherGivers, nextReceivers, SECRET_SANTA_CONFIG.exclusions);
+      });
+
+      if (shuffledCandidates.length === 0) {
+        return { error: "Aucun tirage valide possible avec la configuration actuelle." };
+      }
+
+      const chosenReceiver = shuffledCandidates[randomInt(shuffledCandidates.length)];
+      saveStoredDraw(giverNorm, chosenReceiver);
+      return { receiver: chosenReceiver };
+    }
+
+    if (isOrganizerLocked) {
+      organizerToggleWrap.style.display = "none";
+      orgPanel.style.display = "none";
+    }
+
+    function showError(msg) {
+      errorBox.textContent = msg;
+      errorBox.style.display = "block";
+    }
+
+    function hideError() {
+      errorBox.style.display = "none";
+      errorBox.textContent = "";
+    }
+
+    function setBlurred(state) {
+      isBlurred = state;
+      secretTargetEl.classList.toggle("blurred", isBlurred);
+      toggleBlurBtn.textContent = isBlurred ? "Afficher" : "Masquer";
+    }
+
+    function renderRecipientAvatar(name) {
+      const photoUrl = getPhotoForParticipant(name);
+      const initials = (name || "?")
+        .split(/\s+/)
+        .map((part) => part[0])
+        .join("")
+        .slice(0, 2)
+        .toUpperCase();
+
+      recipientFallbackEl.textContent = initials;
+
+      if (!photoUrl) {
+        recipientPhotoEl.style.display = "none";
+        recipientFallbackEl.style.display = "flex";
+        return;
+      }
+
+      recipientPhotoEl.onload = () => {
+        recipientPhotoEl.style.display = "block";
+        recipientFallbackEl.style.display = "none";
+      };
+      recipientPhotoEl.onerror = () => {
+        recipientPhotoEl.style.display = "none";
+        recipientFallbackEl.style.display = "flex";
+      };
+      recipientPhotoEl.alt = name;
+      recipientPhotoEl.src = photoUrl;
+    }
+
+    function populateSelect() {
+      selectEl.innerHTML = "";
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "Choisis ton prénom...";
+      selectEl.appendChild(placeholder);
+
+      currentParticipants.forEach((name) => {
+        const opt = document.createElement("option");
+        opt.value = name;
+        opt.textContent = name;
+        selectEl.appendChild(opt);
+      });
+
+      textareaEl.value = currentParticipants.join("\n");
+    }
+
+    function findMatchedParticipant(rawValue) {
+      const norm = normalizeName(rawValue);
+      if (!norm) return null;
+      return currentParticipants.find((p) => normalizeName(p) === norm) || null;
+    }
+
+    revealBtn.addEventListener("click", () => {
+      hideError();
+
+      const typed = inputEl.value.trim();
+      const chosen = typed ? findMatchedParticipant(typed) : selectEl.value;
+
+      if (!chosen) {
+        if (typed) {
+          showError("Ce prénom ne figure pas dans la liste des participants.");
+        } else {
+          showError("Sélectionne ou saisis ton prénom.");
+        }
+        return;
+      }
+
+      const pick = pickAvailableReceiver(chosen);
+      if (pick.error) {
+        showError(pick.error);
+        return;
+      }
+
+      recipientNameEl.textContent = pick.receiver;
+      renderRecipientAvatar(pick.receiver);
+      setBlurred(false);
+      revealBox.style.display = "block";
+      launchConfetti();
+    });
+
+    inputEl.addEventListener("input", () => {
+      hideError();
+      const matched = findMatchedParticipant(inputEl.value);
+      if (matched) {
+        selectEl.value = matched;
+      }
+    });
+
+    selectEl.addEventListener("change", () => {
+      hideError();
+      if (selectEl.value) {
+        inputEl.value = selectEl.value;
+      }
+    });
+
+    toggleBlurBtn.addEventListener("click", () => {
+      setBlurred(!isBlurred);
+    });
+
+    resetBtn.addEventListener("click", () => {
+      revealBox.style.display = "none";
+      setBlurred(false);
+      selectEl.value = "";
+      inputEl.value = "";
+      hideError();
+    });
+
+    toggleKitschBtn.addEventListener("click", () => {
+      document.body.classList.toggle("kitsch-mode");
+      if (document.body.classList.contains("kitsch-mode")) {
+        launchConfetti();
+      }
+    });
+
+    toggleOrgBtn.addEventListener("click", () => {
+      if (isOrganizerLocked) return;
+      const isOpen = orgPanel.style.display === "block";
+      orgPanel.style.display = isOpen ? "none" : "block";
+    });
+
+    function parseTextareaNames() {
+      return textareaEl.value
+        .split(/[\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+
+    function buildParticipantShareUrl() {
+      const base = `${window.location.origin}${window.location.pathname}`;
+      return `${base}${encodeStateToHash(currentParticipants, currentSeed)}`;
+    }
+
+    savePoolBtn.addEventListener("click", () => {
+      hideError();
+      const list = parseTextareaNames();
+      const err = validatePool(list);
+      if (err) {
+        showError(err);
+        return;
+      }
+      currentParticipants = list;
+      currentSeed = generateRandomSeed();
+      clearStoredDraws();
+      revealBox.style.display = "none";
+      populateSelect();
+      if (shareBox.style.display === "block") {
+        shareUrlInput.value = buildParticipantShareUrl();
+      }
+    });
+
+    reshuffleBtn.addEventListener("click", () => {
+      hideError();
+      currentSeed = generateRandomSeed();
+      clearStoredDraws();
+      revealBox.style.display = "none";
+      if (shareBox.style.display === "block") {
+        shareUrlInput.value = buildParticipantShareUrl();
+      }
+    });
+
+    makeLinkBtn.addEventListener("click", () => {
+      shareUrlInput.value = buildParticipantShareUrl();
+      shareBox.style.display = "block";
+      copiedMsg.style.display = "none";
+    });
+
+    copyLinkBtn.addEventListener("click", async () => {
+      const url = shareUrlInput.value;
+      if (!url) return;
+      try {
+        await navigator.clipboard.writeText(url);
+        copiedMsg.style.display = "block";
+      } catch (_) {
+        shareUrlInput.select();
+        document.execCommand("copy");
+        copiedMsg.style.display = "block";
+      }
+    });
+
+    applyBackgroundImage();
+    populateSelect();
+  </script>
+</body>
+</html>
