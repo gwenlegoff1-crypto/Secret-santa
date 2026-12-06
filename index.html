@@ -442,7 +442,7 @@
       <h2>Participants</h2>
       <textarea id="participants-textarea" placeholder="Un prénom par ligne ou séparés par des virgules"></textarea>
       <p class="hint">
-        Chaque tirage génère une clé aléatoire unique : personne ne se tire soi-même, et le lien partagé garde exactement ce tirage pour tout le monde.
+        Chaque tirage génère une clé aléatoire unique : personne ne se tire soi-même, et un receveur déjà attribué ne peut plus être tiré.
       </p>
       <div style="display: flex; gap: 8px; flex-wrap: wrap;">
         <button type="button" class="btn btn-primary btn-sm" id="save-pool-btn">
@@ -470,9 +470,6 @@
   </main>
 
   <script>
-    // =========================================================================
-    // CONFIGURATION À MODIFIER ICI
-    // =========================================================================
     const SECRET_SANTA_CONFIG = {
       participants: [
         "Steph",
@@ -490,15 +487,10 @@
         "Aliona": ""
       },
 
-      // Mets "IMG_1058.jpeg" ici une fois l'image uploadée sur GitHub
       backgroundImage: "",
-
       exclusions: [],
-
-      // Si laissé vide, un tirage aléatoire est généré à chaque chargement
       drawSeed: ""
     };
-    // =========================================================================
 
     function generateRandomSeed() {
       if (window.crypto && window.crypto.getRandomValues) {
@@ -722,6 +714,83 @@
       : (SECRET_SANTA_CONFIG.drawSeed || "").trim() || generateRandomSeed();
     let isBlurred = false;
 
+    const STORAGE_KEY = "secret_santa_drawn_v1";
+
+    function getStoredDraws() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return { seed: currentSeed, draws: {} };
+        const parsed = JSON.parse(raw);
+        if (parsed.seed !== currentSeed) {
+          return { seed: currentSeed, draws: {} };
+        }
+        return { seed: currentSeed, draws: parsed.draws || {} };
+      } catch (_) {
+        return { seed: currentSeed, draws: {} };
+      }
+    }
+
+    function saveStoredDraw(giverNorm, receiverName) {
+      const state = getStoredDraws();
+      state.draws[giverNorm] = receiverName;
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({ seed: currentSeed, draws: state.draws }));
+      } catch (_) {}
+    }
+
+    function clearStoredDraws() {
+      try {
+        localStorage.removeItem(STORAGE_KEY);
+      } catch (_) {}
+    }
+
+    function pickAvailableReceiver(giverName) {
+      const result = computeAssignments(
+        currentParticipants,
+        SECRET_SANTA_CONFIG.exclusions,
+        currentSeed
+      );
+      if (result.error) return result;
+
+      const giverNorm = normalizeName(giverName);
+      const stored = getStoredDraws();
+
+      // Si ce participant a déjà tiré au sort avec cette seed, on lui rend son résultat
+      if (stored.draws[giverNorm]) {
+        return { receiver: stored.draws[giverNorm] };
+      }
+
+      const alreadyTakenNorm = new Set(
+        Object.values(stored.draws).map((r) => normalizeName(r))
+      );
+
+      const candidates = currentParticipants.filter((candidate) => {
+        const cNorm = normalizeName(candidate);
+        if (cNorm === giverNorm) return false;
+        if (alreadyTakenNorm.has(cNorm)) return false;
+        const edge = `${giverNorm}->${cNorm}`;
+        const forbidden = new Set(
+          (SECRET_SANTA_CONFIG.exclusions || []).map(([from, to]) => `${normalizeName(from)}->${normalizeName(to)}`)
+        );
+        return !forbidden.has(edge);
+      });
+
+      if (candidates.length === 0) {
+        return { error: "Plus aucun prénom disponible pour le tirage." };
+      }
+
+      // Si le tirage précalculé est encore disponible, on l'utilise ; sinon on pioche au hasard parmi les restants
+      const planned = result.assignments.get(giverNorm);
+      let chosenReceiver = planned;
+      if (!planned || alreadyTakenNorm.has(normalizeName(planned))) {
+        const idx = Math.floor(Math.random() * candidates.length);
+        chosenReceiver = candidates[idx];
+      }
+
+      saveStoredDraw(giverNorm, chosenReceiver);
+      return { receiver: chosenReceiver };
+    }
+
     const selectEl = document.getElementById("participant-select");
     const inputEl = document.getElementById("participant-input");
     const revealBtn = document.getElementById("reveal-btn");
@@ -835,20 +904,14 @@
         return;
       }
 
-      const result = computeAssignments(
-        currentParticipants,
-        SECRET_SANTA_CONFIG.exclusions,
-        currentSeed
-      );
-
-      if (result.error) {
-        showError(result.error);
+      const pick = pickAvailableReceiver(chosen);
+      if (pick.error) {
+        showError(pick.error);
         return;
       }
 
-      const target = result.assignments.get(normalizeName(chosen));
-      recipientNameEl.textContent = target;
-      renderRecipientAvatar(target);
+      recipientNameEl.textContent = pick.receiver;
+      renderRecipientAvatar(pick.receiver);
       setBlurred(false);
       revealBox.style.display = "block";
       launchConfetti();
@@ -915,6 +978,7 @@
         return;
       }
       currentParticipants = list;
+      clearStoredDraws();
       revealBox.style.display = "none";
       populateSelect();
       if (shareBox.style.display === "block") {
@@ -925,6 +989,7 @@
     reshuffleBtn.addEventListener("click", () => {
       hideError();
       currentSeed = generateRandomSeed();
+      clearStoredDraws();
       revealBox.style.display = "none";
       if (shareBox.style.display === "block") {
         shareUrlInput.value = buildParticipantShareUrl();
