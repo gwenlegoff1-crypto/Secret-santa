@@ -249,6 +249,10 @@
       margin-bottom: 12px;
     }
 
+    .secret-target {
+      user-select: none;
+    }
+
     .recipient-photo-wrap {
       width: 112px;
       height: 112px;
@@ -400,11 +404,13 @@
 
     <section class="reveal-box" id="reveal-box" aria-live="polite">
       <div class="reveal-label">Tu offres un cadeau à :</div>
-      <div class="recipient-photo-wrap">
-        <img id="recipient-photo" class="recipient-photo" alt="" />
-        <div id="recipient-fallback" class="recipient-fallback"></div>
+      <div class="secret-target" id="secret-target">
+        <div class="recipient-photo-wrap">
+          <img id="recipient-photo" class="recipient-photo" alt="" />
+          <div id="recipient-fallback" class="recipient-fallback"></div>
+        </div>
+        <div class="recipient-name" id="recipient-name">—</div>
       </div>
-      <div class="recipient-name" id="recipient-name">—</div>
       <div class="reveal-actions">
         <button type="button" class="btn btn-secondary btn-sm" id="toggle-music-btn">
           Couper le son
@@ -427,14 +433,14 @@
       <h2>Participants</h2>
       <textarea id="participants-textarea" placeholder="Un prénom par ligne ou séparés par des virgules"></textarea>
       <p class="hint">
-        Chaque tirage relance une distribution aléatoire sans auto-attribution. Si tu génères un lien, il fige cette distribution pour les participants.
+        Le tirage est figé pour chaque participant : cliquer plusieurs fois sur le même prénom garde toujours la même attribution. Utilise « Reset tirage » pour relancer une nouvelle attribution globale.
       </p>
       <div style="display: flex; gap: 8px; flex-wrap: wrap;">
         <button type="button" class="btn btn-primary btn-sm" id="save-pool-btn">
           Appliquer la liste
         </button>
-        <button type="button" class="btn btn-secondary btn-sm" id="reshuffle-btn">
-          Nouveau tirage aléatoire
+        <button type="button" class="btn btn-secondary btn-sm" id="reset-draw-btn">
+          Reset tirage
         </button>
         <button type="button" class="btn btn-secondary btn-sm" id="make-link-btn">
           Générer un lien participant
@@ -506,15 +512,6 @@
       });
     }
 
-    function randomFloat() {
-      if (window.crypto && window.crypto.getRandomValues) {
-        const arr = new Uint32Array(1);
-        window.crypto.getRandomValues(arr);
-        return arr[0] / 4294967296;
-      }
-      return Math.random();
-    }
-
     function generateRandomSeed() {
       if (window.crypto && window.crypto.getRandomValues) {
         const arr = new Uint32Array(4);
@@ -554,7 +551,29 @@
       return "";
     }
 
-    function computeFreshRandomAssignments(participants, exclusions, previousTargetByGiver) {
+    function hashString(str) {
+      let h = 2166136261 >>> 0;
+      for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return h >>> 0;
+    }
+
+    function mulberry32(seed) {
+      let a = seed >>> 0;
+      return function () {
+        a |= 0;
+        a = (a + 0x6d2b79f5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    // Génère une bijection complète et figée pour un seed donné :
+    // chaque participant a un seul et unique destinataire, sans boucle sur soi-même.
+    function computeFixedAssignments(participants, exclusions, seedStr) {
       const n = participants.length;
       if (n < 2) {
         return { error: "Il faut au moins 2 participants pour faire un tirage." };
@@ -571,9 +590,11 @@
       );
 
       for (let attempt = 0; attempt < 300; attempt++) {
+        const rng = mulberry32(hashString(`${seedStr}::${attempt}::${participants.join("|")}`));
         const receivers = [...participants];
+
         for (let i = receivers.length - 1; i > 0; i--) {
-          const j = Math.floor(randomFloat() * (i + 1));
+          const j = Math.floor(rng() * (i + 1));
           [receivers[i], receivers[j]] = [receivers[j], receivers[i]];
         }
 
@@ -583,27 +604,15 @@
         for (let i = 0; i < n; i++) {
           const giver = participants[i];
           const receiver = receivers[i];
-          const giverNorm = normalizeName(giver);
-          const edge = `${giverNorm}->${normalizeName(receiver)}`;
-
-          if (giverNorm === normalizeName(receiver) || forbidden.has(edge)) {
+          const edge = `${normalizeName(giver)}->${normalizeName(receiver)}`;
+          if (normalizeName(giver) === normalizeName(receiver) || forbidden.has(edge)) {
             valid = false;
             break;
           }
-          map.set(giverNorm, receiver);
+          map.set(normalizeName(giver), receiver);
         }
 
         if (valid) {
-          if (attempt < 150 && previousTargetByGiver && previousTargetByGiver.size > 0) {
-            let repeated = false;
-            for (const [k, prevVal] of previousTargetByGiver.entries()) {
-              if (map.get(k) === prevVal) {
-                repeated = true;
-                break;
-              }
-            }
-            if (repeated) continue;
-          }
           return { assignments: map };
         }
       }
@@ -723,7 +732,6 @@
 
     let currentParticipants = hashState ? hashState.participants : [...SECRET_SANTA_CONFIG.participants];
     let currentSeed = hashState ? hashState.seed : generateRandomSeed();
-    let lastAssignments = new Map();
 
     const selectEl = document.getElementById("participant-select");
     const inputEl = document.getElementById("participant-input");
@@ -741,7 +749,7 @@
     const orgPanel = document.getElementById("organizer-panel");
     const textareaEl = document.getElementById("participants-textarea");
     const savePoolBtn = document.getElementById("save-pool-btn");
-    const reshuffleBtn = document.getElementById("reshuffle-btn");
+    const resetDrawBtn = document.getElementById("reset-draw-btn");
     const makeLinkBtn = document.getElementById("make-link-btn");
     const shareBox = document.getElementById("share-box");
     const shareUrlInput = document.getElementById("share-url");
@@ -830,19 +838,16 @@
         return;
       }
 
-      const result = computeFreshRandomAssignments(
+      const result = computeFixedAssignments(
         currentParticipants,
         SECRET_SANTA_CONFIG.exclusions,
-        lastAssignments
+        currentSeed
       );
 
       if (result.error) {
         showError(result.error);
         return;
       }
-
-      lastAssignments = result.assignments;
-      currentSeed = generateRandomSeed();
 
       const target = result.assignments.get(normalizeName(chosen));
       recipientNameEl.textContent = target;
@@ -905,14 +910,14 @@
     savePoolBtn.addEventListener("click", () => {
       hideError();
       const list = parseTextareaNames();
-      const check = computeFreshRandomAssignments(list, SECRET_SANTA_CONFIG.exclusions, null);
+      const nextSeed = generateRandomSeed();
+      const check = computeFixedAssignments(list, SECRET_SANTA_CONFIG.exclusions, nextSeed);
       if (check.error) {
         showError(check.error);
         return;
       }
       currentParticipants = list;
-      lastAssignments = check.assignments;
-      currentSeed = generateRandomSeed();
+      currentSeed = nextSeed;
       revealBox.style.display = "none";
       populateSelect();
       if (shareBox.style.display === "block") {
@@ -920,19 +925,19 @@
       }
     });
 
-    reshuffleBtn.addEventListener("click", () => {
+    resetDrawBtn.addEventListener("click", () => {
       hideError();
-      const check = computeFreshRandomAssignments(
+      const nextSeed = generateRandomSeed();
+      const check = computeFixedAssignments(
         currentParticipants,
         SECRET_SANTA_CONFIG.exclusions,
-        lastAssignments
+        nextSeed
       );
       if (check.error) {
         showError(check.error);
         return;
       }
-      lastAssignments = check.assignments;
-      currentSeed = generateRandomSeed();
+      currentSeed = nextSeed;
       revealBox.style.display = "none";
       if (shareBox.style.display === "block") {
         shareUrlInput.value = buildParticipantShareUrl();
