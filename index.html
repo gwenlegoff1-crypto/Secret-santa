@@ -249,16 +249,6 @@
       margin-bottom: 12px;
     }
 
-    .secret-target {
-      transition: filter 0.18s ease, opacity 0.18s ease;
-      user-select: none;
-    }
-
-    .secret-target.blurred {
-      filter: blur(11px);
-      opacity: 0.4;
-    }
-
     .recipient-photo-wrap {
       width: 112px;
       height: 112px;
@@ -410,19 +400,14 @@
 
     <section class="reveal-box" id="reveal-box" aria-live="polite">
       <div class="reveal-label">Tu offres un cadeau à :</div>
-      <div class="secret-target" id="secret-target">
-        <div class="recipient-photo-wrap">
-          <img id="recipient-photo" class="recipient-photo" alt="" />
-          <div id="recipient-fallback" class="recipient-fallback"></div>
-        </div>
-        <div class="recipient-name" id="recipient-name">—</div>
+      <div class="recipient-photo-wrap">
+        <img id="recipient-photo" class="recipient-photo" alt="" />
+        <div id="recipient-fallback" class="recipient-fallback"></div>
       </div>
+      <div class="recipient-name" id="recipient-name">—</div>
       <div class="reveal-actions">
-        <button type="button" class="btn btn-secondary btn-sm" id="toggle-blur-btn">
-          Masquer
-        </button>
-        <button type="button" class="btn btn-secondary btn-sm" id="reset-btn">
-          Changer de prénom / Relancer
+        <button type="button" class="btn btn-secondary btn-sm" id="toggle-music-btn">
+          Couper le son
         </button>
       </div>
     </section>
@@ -493,9 +478,33 @@
       // Mets "IMG_1058.jpeg" ici une fois l'image uploadée sur GitHub
       backgroundImage: "",
 
+      // Fichier audio à la racine du dépôt GitHub
+      revealMusic: "Mariah Carey - All I Want For Christmas Is You.mp3",
+
       exclusions: []
     };
     // =========================================================================
+
+    const revealAudio = new Audio();
+    revealAudio.preload = "auto";
+    revealAudio.loop = true;
+    revealAudio.volume = 0.85;
+    if ((SECRET_SANTA_CONFIG.revealMusic || "").trim()) {
+      revealAudio.src = encodeURI(SECRET_SANTA_CONFIG.revealMusic.trim());
+    }
+
+    function updateMusicButtonLabel() {
+      const btn = document.getElementById("toggle-music-btn");
+      if (!btn) return;
+      btn.textContent = revealAudio.paused ? "Remettre le son" : "Couper le son";
+    }
+
+    function playRevealMusic() {
+      if (!revealAudio.src) return;
+      revealAudio.play().then(updateMusicButtonLabel).catch(() => {
+        updateMusicButtonLabel();
+      });
+    }
 
     function randomFloat() {
       if (window.crypto && window.crypto.getRandomValues) {
@@ -585,7 +594,6 @@
         }
 
         if (valid) {
-          // Essaie d'éviter de répéter exactement le même tirage consécutif pour un même prénom
           if (attempt < 150 && previousTargetByGiver && previousTargetByGiver.size > 0) {
             let repeated = false;
             for (const [k, prevVal] of previousTargetByGiver.entries()) {
@@ -716,19 +724,16 @@
     let currentParticipants = hashState ? hashState.participants : [...SECRET_SANTA_CONFIG.participants];
     let currentSeed = hashState ? hashState.seed : generateRandomSeed();
     let lastAssignments = new Map();
-    let isBlurred = false;
 
     const selectEl = document.getElementById("participant-select");
     const inputEl = document.getElementById("participant-input");
     const revealBtn = document.getElementById("reveal-btn");
     const errorBox = document.getElementById("error-box");
     const revealBox = document.getElementById("reveal-box");
-    const secretTargetEl = document.getElementById("secret-target");
     const recipientPhotoEl = document.getElementById("recipient-photo");
     const recipientFallbackEl = document.getElementById("recipient-fallback");
     const recipientNameEl = document.getElementById("recipient-name");
-    const toggleBlurBtn = document.getElementById("toggle-blur-btn");
-    const resetBtn = document.getElementById("reset-btn");
+    const toggleMusicBtn = document.getElementById("toggle-music-btn");
 
     const organizerToggleWrap = document.getElementById("organizer-toggle");
     const toggleOrgBtn = document.getElementById("toggle-organizer-btn");
@@ -756,12 +761,6 @@
     function hideError() {
       errorBox.style.display = "none";
       errorBox.textContent = "";
-    }
-
-    function setBlurred(state) {
-      isBlurred = state;
-      secretTargetEl.classList.toggle("blurred", isBlurred);
-      toggleBlurBtn.textContent = isBlurred ? "Afficher" : "Masquer";
     }
 
     function renderRecipientAvatar(name) {
@@ -848,9 +847,19 @@
       const target = result.assignments.get(normalizeName(chosen));
       recipientNameEl.textContent = target;
       renderRecipientAvatar(target);
-      setBlurred(false);
       revealBox.style.display = "block";
       launchConfetti();
+      playRevealMusic();
+    });
+
+    toggleMusicBtn.addEventListener("click", () => {
+      if (!revealAudio.src) return;
+      if (revealAudio.paused) {
+        revealAudio.play().then(updateMusicButtonLabel).catch(() => {});
+      } else {
+        revealAudio.pause();
+        updateMusicButtonLabel();
+      }
     });
 
     inputEl.addEventListener("input", () => {
@@ -866,18 +875,6 @@
       if (selectEl.value) {
         inputEl.value = selectEl.value;
       }
-    });
-
-    toggleBlurBtn.addEventListener("click", () => {
-      setBlurred(!isBlurred);
-    });
-
-    resetBtn.addEventListener("click", () => {
-      revealBox.style.display = "none";
-      setBlurred(false);
-      selectEl.value = "";
-      inputEl.value = "";
-      hideError();
     });
 
     toggleKitschBtn.addEventListener("click", () => {
