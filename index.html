@@ -421,11 +421,8 @@
         <button type="button" class="btn btn-secondary btn-sm" id="toggle-blur-btn">
           Masquer
         </button>
-        <button type="button" class="btn btn-secondary btn-sm" id="toggle-audio-btn">
-          Couper le son
-        </button>
         <button type="button" class="btn btn-secondary btn-sm" id="reset-btn">
-          Changer de prénom
+          Changer de prénom / Relancer
         </button>
       </div>
     </section>
@@ -445,7 +442,7 @@
       <h2>Participants</h2>
       <textarea id="participants-textarea" placeholder="Un prénom par ligne ou séparés par des virgules"></textarea>
       <p class="hint">
-        Chaque tirage génère une clé aléatoire unique : personne ne se tire soi-même, et le lien partagé garde exactement ce tirage pour tout le monde.
+        Chaque tirage relance une distribution aléatoire sans auto-attribution. Si tu génères un lien, il fige cette distribution pour les participants.
       </p>
       <div style="display: flex; gap: 8px; flex-wrap: wrap;">
         <button type="button" class="btn btn-primary btn-sm" id="save-pool-btn">
@@ -496,53 +493,17 @@
       // Mets "IMG_1058.jpeg" ici une fois l'image uploadée sur GitHub
       backgroundImage: "",
 
-      // Fichier audio joué au moment de la révélation
-      revealSong: "Mariah Carey - All I want for Christmas is you",
-
-      exclusions: [],
-
-      // Si laissé vide, un tirage aléatoire est généré à chaque chargement
-      drawSeed: ""
+      exclusions: []
     };
     // =========================================================================
 
-    const revealAudio = new Audio();
-    revealAudio.loop = true;
-    revealAudio.volume = 0.75;
-    let audioTryIndex = 0;
-
-    function getRevealAudioSources() {
-      const raw = (SECRET_SANTA_CONFIG.revealSong || "").trim();
-      if (!raw) return [];
-      if (/\.(mp3|m4a|wav|ogg)$/i.test(raw)) {
-        return [encodeURI(raw)];
+    function randomFloat() {
+      if (window.crypto && window.crypto.getRandomValues) {
+        const arr = new Uint32Array(1);
+        window.crypto.getRandomValues(arr);
+        return arr[0] / 4294967296;
       }
-      return [".mp3", ".m4a", ".wav", ".ogg"].map((ext) => encodeURI(`${raw}${ext}`));
-    }
-
-    function playRevealMusic() {
-      const sources = getRevealAudioSources();
-      if (!sources.length) return;
-      revealAudio.pause();
-      revealAudio.currentTime = 0;
-      audioTryIndex = 0;
-
-      const tryNext = () => {
-        if (audioTryIndex >= sources.length) return;
-        revealAudio.src = sources[audioTryIndex++];
-        revealAudio.play().catch(() => {});
-      };
-
-      revealAudio.onerror = tryNext;
-      tryNext();
-      if (toggleAudioBtn) toggleAudioBtn.textContent = "Couper le son";
-    }
-
-    function stopRevealMusic() {
-      revealAudio.onerror = null;
-      revealAudio.pause();
-      revealAudio.currentTime = 0;
-      if (toggleAudioBtn) toggleAudioBtn.textContent = "Couper le son";
+      return Math.random();
     }
 
     function generateRandomSeed() {
@@ -584,27 +545,7 @@
       return "";
     }
 
-    function hashString(str) {
-      let h = 2166136261 >>> 0;
-      for (let i = 0; i < str.length; i++) {
-        h ^= str.charCodeAt(i);
-        h = Math.imul(h, 16777619);
-      }
-      return h >>> 0;
-    }
-
-    function mulberry32(seed) {
-      let a = seed >>> 0;
-      return function () {
-        a |= 0;
-        a = (a + 0x6d2b79f5) | 0;
-        let t = Math.imul(a ^ (a >>> 15), 1 | a);
-        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-      };
-    }
-
-    function computeAssignments(participants, exclusions, seedStr) {
+    function computeFreshRandomAssignments(participants, exclusions, previousTargetByGiver) {
       const n = participants.length;
       if (n < 2) {
         return { error: "Il faut au moins 2 participants pour faire un tirage." };
@@ -620,12 +561,10 @@
         (exclusions || []).map(([from, to]) => `${normalizeName(from)}->${normalizeName(to)}`)
       );
 
-      for (let attempt = 0; attempt < 250; attempt++) {
-        const rng = mulberry32(hashString(`${seedStr}::${attempt}::${participants.join("|")}`));
+      for (let attempt = 0; attempt < 300; attempt++) {
         const receivers = [...participants];
-
         for (let i = receivers.length - 1; i > 0; i--) {
-          const j = Math.floor(rng() * (i + 1));
+          const j = Math.floor(randomFloat() * (i + 1));
           [receivers[i], receivers[j]] = [receivers[j], receivers[i]];
         }
 
@@ -635,15 +574,28 @@
         for (let i = 0; i < n; i++) {
           const giver = participants[i];
           const receiver = receivers[i];
-          const edge = `${normalizeName(giver)}->${normalizeName(receiver)}`;
-          if (normalizeName(giver) === normalizeName(receiver) || forbidden.has(edge)) {
+          const giverNorm = normalizeName(giver);
+          const edge = `${giverNorm}->${normalizeName(receiver)}`;
+
+          if (giverNorm === normalizeName(receiver) || forbidden.has(edge)) {
             valid = false;
             break;
           }
-          map.set(normalizeName(giver), receiver);
+          map.set(giverNorm, receiver);
         }
 
         if (valid) {
+          // Essaie d'éviter de répéter exactement le même tirage consécutif pour un même prénom
+          if (attempt < 150 && previousTargetByGiver && previousTargetByGiver.size > 0) {
+            let repeated = false;
+            for (const [k, prevVal] of previousTargetByGiver.entries()) {
+              if (map.get(k) === prevVal) {
+                repeated = true;
+                break;
+              }
+            }
+            if (repeated) continue;
+          }
           return { assignments: map };
         }
       }
@@ -762,9 +714,8 @@
     const isOrganizerLocked = isOrganizerLockedByUrl(hashState);
 
     let currentParticipants = hashState ? hashState.participants : [...SECRET_SANTA_CONFIG.participants];
-    let currentSeed = hashState
-      ? hashState.seed
-      : (SECRET_SANTA_CONFIG.drawSeed || "").trim() || generateRandomSeed();
+    let currentSeed = hashState ? hashState.seed : generateRandomSeed();
+    let lastAssignments = new Map();
     let isBlurred = false;
 
     const selectEl = document.getElementById("participant-select");
@@ -777,7 +728,6 @@
     const recipientFallbackEl = document.getElementById("recipient-fallback");
     const recipientNameEl = document.getElementById("recipient-name");
     const toggleBlurBtn = document.getElementById("toggle-blur-btn");
-    const toggleAudioBtn = document.getElementById("toggle-audio-btn");
     const resetBtn = document.getElementById("reset-btn");
 
     const organizerToggleWrap = document.getElementById("organizer-toggle");
@@ -881,10 +831,10 @@
         return;
       }
 
-      const result = computeAssignments(
+      const result = computeFreshRandomAssignments(
         currentParticipants,
         SECRET_SANTA_CONFIG.exclusions,
-        currentSeed
+        lastAssignments
       );
 
       if (result.error) {
@@ -892,12 +842,14 @@
         return;
       }
 
+      lastAssignments = result.assignments;
+      currentSeed = generateRandomSeed();
+
       const target = result.assignments.get(normalizeName(chosen));
       recipientNameEl.textContent = target;
       renderRecipientAvatar(target);
       setBlurred(false);
       revealBox.style.display = "block";
-      playRevealMusic();
       launchConfetti();
     });
 
@@ -920,17 +872,7 @@
       setBlurred(!isBlurred);
     });
 
-    toggleAudioBtn.addEventListener("click", () => {
-      if (revealAudio.paused) {
-        playRevealMusic();
-      } else {
-        revealAudio.pause();
-        toggleAudioBtn.textContent = "Remettre le son";
-      }
-    });
-
     resetBtn.addEventListener("click", () => {
-      stopRevealMusic();
       revealBox.style.display = "none";
       setBlurred(false);
       selectEl.value = "";
@@ -966,13 +908,14 @@
     savePoolBtn.addEventListener("click", () => {
       hideError();
       const list = parseTextareaNames();
-      const check = computeAssignments(list, SECRET_SANTA_CONFIG.exclusions, currentSeed);
+      const check = computeFreshRandomAssignments(list, SECRET_SANTA_CONFIG.exclusions, null);
       if (check.error) {
         showError(check.error);
         return;
       }
       currentParticipants = list;
-      stopRevealMusic();
+      lastAssignments = check.assignments;
+      currentSeed = generateRandomSeed();
       revealBox.style.display = "none";
       populateSelect();
       if (shareBox.style.display === "block") {
@@ -982,8 +925,17 @@
 
     reshuffleBtn.addEventListener("click", () => {
       hideError();
+      const check = computeFreshRandomAssignments(
+        currentParticipants,
+        SECRET_SANTA_CONFIG.exclusions,
+        lastAssignments
+      );
+      if (check.error) {
+        showError(check.error);
+        return;
+      }
+      lastAssignments = check.assignments;
       currentSeed = generateRandomSeed();
-      stopRevealMusic();
       revealBox.style.display = "none";
       if (shareBox.style.display === "block") {
         shareUrlInput.value = buildParticipantShareUrl();
